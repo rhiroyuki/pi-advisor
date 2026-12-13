@@ -4,6 +4,50 @@ Bring the **advisor pattern** from popular agentic coding harnesses to Pi: a
 stronger reviewer model that the working agent consults mid-task through a
 parameterless `advisor` tool.
 
+## Install in Pi
+
+With the [Pi CLI](https://pi.dev/) installed, run **one** of these commands
+in your terminal. No separate `npm install` or build step is needed.
+
+**From npm** (latest release):
+
+```bash
+pi install npm:@rhiroyuki/pi-advisor
+```
+
+Keep the `@rhiroyuki/` scope. The unscoped `pi-advisor` package is a different
+extension.
+
+**From GitHub** (latest source):
+
+```bash
+pi install git:github.com/rhiroyuki/pi-advisor
+```
+
+Pi installs packages for your user account by default. To install only for the
+current project, append `--local` to the install command. To try the extension
+for one session without adding it to your Pi settings, run:
+
+```bash
+pi -e git:github.com/rhiroyuki/pi-advisor
+```
+
+### Enable the advisor
+
+1. Start `pi`, or run `/reload` inside an existing Pi session.
+2. Type `/advisor` in Pi and choose a reviewer model from the list. Pick a
+   model you already have access to, ideally stronger than your main model.
+3. Check the footer for `advisor: <provider/model>`. This confirms the advisor
+   is enabled without making a paid consultation.
+
+To disable consultations without uninstalling the extension, run `/advisor off`.
+
+**Privacy:** Each consultation sends the current branch’s conversation to the
+selected advisor provider, which may differ from your main model’s provider.
+This can include source code, command output, images, and active tool
+descriptions. Secrets in that content are not automatically redacted. Choose a
+provider you trust with this data, or use `/advisor off` to disable consultations.
+
 ## The advisor pattern
 
 Harnesses that ship this feature work roughly like this:
@@ -47,16 +91,8 @@ presented as advice.
 
 ## Usage
 
-```bash
-# Try it for one session. Replace provider/model-id with an available model.
-pi -e ./pi-advisor --advisor provider/model-id
-
-# or install persistently
-pi install ./pi-advisor          # or npm:/git: sources
-pi install ./pi-advisor --local  # project scope
-```
-
-Then in a session:
+After installation, start Pi with `pi --advisor provider/model-id` (substitute
+an available model), or choose one during a session:
 
 - `/advisor` — open the model picker (TUI), or
 - `/advisor provider/model-id` — set directly, or
