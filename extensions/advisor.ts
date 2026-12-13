@@ -73,7 +73,7 @@ When you advise:
  * advisor tool is active. Modeled on the "# Advisor Tool" block popular
  * harnesses inject.
  */
-const ADVISOR_POLICY = "Default to no advisor call. Consult only on an explicit user request, for a major decision with significant consequences, or for a substantive review of completed work. At most one call per user message.";
+const ADVISOR_POLICY = "Proactively consult the advisor before committing to a major change or substantial implementation when a second opinion could materially improve the plan or catch a costly mistake. No explicit user request is needed. Also consult when the user asks or when a substantive review of completed work could catch a significant issue. Skip routine work. At most one call per user message.";
 
 const ADVISOR_TOOL_INSTRUCTIONS = `# Advisor Tool
 
@@ -81,7 +81,7 @@ ${ADVISOR_POLICY}
 
 Each call resends the current transcript at the advisor model's rates. Unless the user asks, skip acknowledgments, summaries, routine edits, ordinary debugging, commits, and completion checks. A task ending or the user saying “keep going” is not a request for review.
 
-Gather evidence first. Choose the point where advice can change a major decision or catch a significant correctness issue. Save the deliverable before a review. Check advice against primary evidence yourself; do not automatically request a follow-up.`;
+Gather enough evidence to frame the decision first. For example, consult before choosing an architecture, changing a public interface, or starting a difficult-to-reverse migration if the advice could change your approach. For a review of completed work, save the deliverable first. Check advice against primary evidence yourself; do not automatically request a follow-up.`;
 
 interface AdvisorDetails {
 	model?: string;
@@ -522,7 +522,7 @@ export default function advisorExtension(pi: ExtensionAPI) {
 		label: "Advisor",
 		description:
 			`${ADVISOR_POLICY} Forwards the current transcript, including tool results. Returns advice, not actions.`,
-		promptSnippet: "Optional second opinion for explicit requests, major decisions, or substantive reviews",
+		promptSnippet: "Proactive second opinion before major changes, on request, or for substantive reviews",
 		promptGuidelines: [ADVISOR_POLICY],
 		parameters: Type.Object({}),
 		defaultActive: false,

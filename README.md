@@ -98,10 +98,13 @@ an available model), or choose one during a session:
 - `/advisor provider/model-id` — set directly, or
 - `/advisor off` — disable.
 
-The footer shows `advisor: <provider/model>` while enabled. The default is
-**no consultation**. The agent is instructed to consult only when you ask,
-for a major decision with significant consequences, or for a substantive
-review of completed work. Routine work and completion checks don’t qualify.
+The footer shows `advisor: <provider/model>` while enabled. The agent is
+instructed to consult proactively, without waiting for you to ask, before a
+major change or substantial implementation when a second opinion could improve
+the plan or catch a costly mistake. For example, it can consult before choosing
+an architecture or starting a hard-to-reverse migration. It can also consult on
+request or for a substantive review of completed work. Routine work and
+completion checks don’t warrant a proactive call.
 
 The extension enforces **one advisor request per user message**, including
 failed attempts. To request a follow-up, send a new message. Viewing a

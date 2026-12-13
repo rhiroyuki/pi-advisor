@@ -8,7 +8,7 @@
 
 ## Advisor behavior to preserve
 
-- Default to no consultation. Reserve calls for explicit requests, consequential decisions, or substantive reviews. Enforce at most one provider attempt per user message, including failures and concurrent calls. Never retry automatically.
+- Encourage proactive consultation before major changes or substantial implementations when advice could materially improve the plan. No explicit request is needed; requests and substantive reviews also qualify, but routine work does not. Enforce at most one provider attempt per user message, including failures and concurrent calls. Never retry automatically.
 - Send the current branch’s compaction-aware transcript as quoted evidence. Omit private thinking, signatures, and the pending advisor call. Active executor tools are reference text only; never expose callable tools or execute an advisor’s tool requests.
 - Keep request previews in memory only, limited to eight and cleared on session or branch changes. Do not put preview data in tool results, session history, or HTML exports.
 - Request short caching by default. Keep the advisor’s session ID separate from the executor’s, preserve the stable transcript prefix, and release only the advisor’s resources on reset. Respect `/advisor cache off`. Report measured cache reads separately from estimated cost.

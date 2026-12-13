@@ -54,7 +54,7 @@ function setup(rows = 80, responseContent = [{ type: "text", text: "Advisor repl
 		setTools(registered, names) { tools = registered; active = names; },
 		command: (args) => command.handler(args, ctx),
 		shutdown: () => handlers.get("session_shutdown")({}, ctx),
-		guidelines: tool.promptGuidelines,
+		tool,
 		prompt: () => handlers.get("before_agent_start")({ systemPrompt: "Base prompt" }, ctx),
 		renderResult: (result, expanded = false) => tool.renderResult(result, { expanded, isPartial: false }, theme).render(150).join("\n"),
 		closed: () => closed,
@@ -75,16 +75,19 @@ const assistant = (...content) => ({ role: "assistant", content, timestamp: 2 })
 const viewText = (view) => view.render(120).join("\n");
 const click = (component) => component.handleMouse({ type: "click", button: "left" });
 
-test("system prompt and tool guidance reserve advisor for requests, major decisions, and substantive reviews", async () => {
+test("system prompt and tool guidance encourage proactive advice before consequential work", async () => {
 	const s = setup();
 	await s.start();
 	const { systemPrompt } = await s.prompt();
-	for (const text of [s.guidelines.join(" "), systemPrompt]) {
-		assert.match(text, /Default to no advisor call/);
-		assert.match(text, /explicit user request.*major decision.*substantive review/);
+	for (const text of [s.tool.description, s.tool.promptGuidelines.join(" "), systemPrompt]) {
+		assert.match(text, /Proactively consult .* before committing to a major change or substantial implementation when a second opinion could/);
+		assert.match(text, /No explicit user request is needed/);
+		assert.match(text, /when the user asks.*substantive review/);
+		assert.match(text, /Skip routine work/);
 		assert.match(text, /At most one call per user message/);
 		assert.doesNotMatch(text, /at least once|before writing, editing|when stuck|again before declaring/i);
 	}
+	assert.match(s.tool.promptSnippet, /Proactive second opinion before major changes/);
 });
 
 test("a duplicate consultation never reaches the provider, even before the result is recorded", async () => {
