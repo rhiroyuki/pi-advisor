@@ -1,0 +1,18 @@
+{
+  "name": "pi-advisor",
+  "version": "0.1.0",
+  "description": "Advisor tool for Pi, in the style of popular agentic coding harnesses: a stronger reviewer model consulted by the agent via a parameterless `advisor` tool that forwards the whole conversation.",
+  "keywords": ["pi-package"],
+  "license": "MIT",
+  "type": "module",
+  "pi": {
+    "extensions": ["./extensions/advisor.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  }
+}
