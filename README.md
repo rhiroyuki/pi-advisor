@@ -19,8 +19,7 @@ Harnesses that ship this feature work roughly like this:
   advice as the tool result.
 - **Prompt injection** — while the tool is available, an `# Advisor Tool`
   instructions block is appended to the system prompt telling the model when
-  to consult the advisor (before substantive work, when stuck, before
-  declaring done, to reconcile conflicting evidence).
+  to consult the advisor.
 
 ## How this package replicates it (client-side)
 
@@ -30,24 +29,24 @@ with a custom tool:
 | Reference harnesses | pi-advisor |
 |---|---|
 | `--advisor <model>` flag | `pi --advisor <model>` flag (registered via `pi.registerFlag`) |
-| `/advisor` command | `/advisor [model|off]` with an interactive model picker |
+| `/advisor` command | `/advisor [model|off|show|cache]` with an interactive model picker |
 | Advisor stored in settings | `~/.pi/agent/advisor.json` (global default) + per-session entry (resumed sessions keep their advisor) |
 | `advisor` tool attached to requests | Registered parameterless `advisor` tool, active only when a model is configured |
 | API forwards full conversation | Tool forwards the compaction-aware current-branch conversation via `ctx.modelRegistry.complete()` |
 | Capability-rank pairing check | Warns when advisor == current main model (Pi has no rank catalog) |
-| `# Advisor Tool` system prompt block | Same instructions appended in `before_agent_start` while the tool is active |
+| `# Advisor Tool` system prompt block | Selective review guidance appended in `before_agent_start` while the tool is active |
 | Advisor result blocks in transcript | Advice returned as tool result with nested usage accounting and a custom TUI renderer |
 
-One Pi-specific wrinkle handled: the in-flight `advisor` tool call is stripped
-from the forwarded history, because Pi synthesizes a "No result provided"
-error result for dangling tool calls and the advisor would otherwise see its
-own pending call.
+The conversation is quoted as a transcript so the advisor reads it as evidence
+rather than continuing the working agent’s conversation. The in-flight
+`advisor` call is omitted. Replies containing tool calls are rejected rather
+than executed or presented as advice.
 
 ## Usage
 
 ```bash
-# try it for one session
-pi -e ./pi-advisor --advisor openai/gpt-5.2
+# Try it for one session. Replace provider/model-id with an available model.
+pi -e ./pi-advisor --advisor provider/model-id
 
 # or install persistently
 pi install ./pi-advisor          # or npm:/git: sources
@@ -60,13 +59,60 @@ Then in a session:
 - `/advisor provider/model-id` — set directly, or
 - `/advisor off` — disable.
 
-The footer shows `advisor: <provider/model>` while enabled. The agent can now
-call `advisor()` at any point; advice comes back as the tool result.
+The footer shows `advisor: <provider/model>` while enabled. The default is
+**no consultation**. The agent is instructed to consult only when you ask,
+for a major decision with significant consequences, or for a substantive
+review of completed work. Routine work and completion checks don’t qualify.
+
+The extension enforces **one advisor request per user message**, including
+failed attempts. To request a follow-up, send a new message. Viewing a
+previous request doesn’t contact the model or use this allowance.
+
+Advisor results show token usage when available, for example:
+`90,179 in · 85,120 cached (94.4%) · 120 out · $0.0793 catalog estimate`.
+**In** includes cache reads and writes. The percentage is the share of input
+read from cache, not the percentage saved on the bill. Catalog estimates may
+not reflect your actual charges or subscription usage. These figures appear
+in the TUI, not in the advice sent to the working agent.
+
+In Pi’s fullscreen TUI, click **[View request]** in the advisor tool block to
+inspect that call. Without a mouse, use `/advisor show` to open the most recent
+request. Scroll with the arrow keys, Page Up/Down, or the mouse wheel, and press
+Escape to close.
+
+The viewer shows the system prompt and conversation Pi passed to the advisor,
+not the provider’s raw API payload. Thinking and provider signatures are not
+forwarded; image data is sent as an attachment and shown as a placeholder. The
+last eight requests are kept in memory only. Switching sessions or branches,
+or reloading Pi, clears them.
+
+## Prompt caching
+
+**Short caching is on by default for all advisor providers.** Pi reuses a
+separate advisor session ID on the current branch. The footer shows the
+requested mode, not a guarantee that the provider will cache the prompt.
+
+- `/advisor cache` — check the current setting without contacting the advisor.
+- `/advisor cache off` — stop reusing the ID and requesting prompt caching.
+  Providers may still cache automatically.
+- `/advisor cache short` — re-enable the default with a fresh ID after opting out.
+
+Changing or disabling the advisor, navigating the session tree, switching
+sessions, or reloading Pi resets the override and discards the previous ID.
+These controls don’t clear the provider’s cache or change the main model’s
+settings. Each consultation still sends the full current transcript and counts
+toward the one-call limit.
+
+Cache support, retention times, and pricing vary by provider and model.
+Repeated consultations can benefit from a shared prompt prefix, but cache
+write fees can make one-off calls more expensive. Check the cached percentage
+and cost on normal tasks rather than making extra calls to warm the cache.
 
 ## Notes
 
-- The advisor call sends the conversation as a plain completion (no tools),
-  so the advisor model should be one your Pi has auth for in
+- The advisor call is a plain completion. Historical tool calls and results
+  are included as evidence, but the main agent’s tool definitions are not
+  advertised to the advisor. The model must be one your Pi has auth for in
   `ctx.modelRegistry.getAvailable()`.
 - Model ids match `provider/modelId`, a bare model id, or a case-insensitive
   substring — the same "alias or full ID" spirit as the harness flag.
