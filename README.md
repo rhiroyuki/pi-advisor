@@ -39,8 +39,11 @@ with a custom tool:
 
 The conversation is quoted as a transcript so the advisor reads it as evidence
 rather than continuing the working agent’s conversation. The in-flight
-`advisor` call is omitted. Replies containing tool calls are rejected rather
-than executed or presented as advice.
+`advisor` call is omitted. After the transcript, the advisor sees a sorted
+list of the working agent’s active tools with brief descriptions, excluding
+`advisor` itself. It can suggest a tool the agent overlooked, but it cannot
+call one. Replies containing tool calls are rejected rather than executed or
+presented as advice.
 
 ## Usage
 
@@ -110,10 +113,10 @@ and cost on normal tasks rather than making extra calls to warm the cache.
 
 ## Notes
 
-- The advisor call is a plain completion. Historical tool calls and results
-  are included as evidence, but the main agent’s tool definitions are not
-  advertised to the advisor. The model must be one your Pi has auth for in
-  `ctx.modelRegistry.getAvailable()`.
+- The advisor call is a plain completion. The tool list is reference text,
+  not callable definitions. It includes no parameter schemas or source paths.
+  Use **[View request]** to inspect the list sent with a consultation.
+- The advisor model must be available through `ctx.modelRegistry.getAvailable()`.
 - Model ids match `provider/modelId`, a bare model id, or a case-insensitive
   substring — the same "alias or full ID" spirit as the harness flag.
 - Best results when the advisor is a genuinely stronger model than the main

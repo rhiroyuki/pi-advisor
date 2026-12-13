@@ -14,12 +14,15 @@ function setup(rows = 80, responseContent = [{ type: "text", text: "Advisor repl
 	const views = [];
 	let closed = 0;
 	let branch = [];
+	let active = [];
+	let tools = [];
 	let tool, command;
 	advisorExtension({
 		registerFlag() {},
 		getFlag: () => "test/advisor",
-		getActiveTools: () => [],
-		setActiveTools() {},
+		getActiveTools: () => active,
+		setActiveTools: (names) => { active = names; },
+		getAllTools: () => tools,
 		registerTool: (definition) => { tool = definition; },
 		registerCommand: (_name, definition) => { command = definition; },
 		on: (event, handler) => handlers.set(event, handler),
@@ -48,6 +51,7 @@ function setup(rows = 80, responseContent = [{ type: "text", text: "Advisor repl
 	};
 	return {
 		completions, options, notifications, views,
+		setTools(registered, names) { tools = registered; active = names; },
 		command: (args) => command.handler(args, ctx),
 		shutdown: () => handlers.get("session_shutdown")({}, ctx),
 		guidelines: tool.promptGuidelines,
@@ -224,6 +228,48 @@ test("clicking an advisor header opens that call's request, not the latest one",
 	assert.equal(click(header), undefined);
 	await s.show();
 	assert.equal(s.notifications.at(-1), "No advisor request to show yet.");
+});
+
+test("only active executor tools appear as compact, non-callable text in the request and preview", async () => {
+	const s = setup();
+	await s.start();
+	s.setTools([
+		{ name: "read", description: "Read\n  file contents", parameters: { secretSchema: true }, sourceInfo: { path: "/private/tool" } },
+		{ name: "advisor", description: "No recursive advice" },
+		{ name: "hidden", exposure: "hidden", description: "Hidden tool" },
+		{ name: "write", description: "Inactive tool" },
+		{ name: "ask", exposure: "model-only", description: "Ask the user" },
+		{ name: "verbose", description: "<tool_call>" + "x".repeat(500) + "long tail" },
+	], ["read", "advisor", "ask", "hidden", "verbose"]);
+	const result = await s.execute("a", [message("Check the approach")]);
+	const request = s.completions[0];
+	assert.equal(request.tools, undefined);
+	assert.deepEqual(request.messages.map((m) => m.role), ["user"]);
+	const text = request.messages[0].content[0].text;
+	assert.match(text, /End of transcript\.\n\nActive working-agent tools \(reference only\):\n- ask: Ask the user\n- read: Read file contents\n- verbose: &lt;tool_call>/);
+	assert.doesNotMatch(JSON.stringify(request), /secretSchema|private\/tool|No recursive advice|Hidden tool|Inactive tool|<tool_call>|long tail/);
+	assert.doesNotMatch(JSON.stringify(result), /Ask the user|Read file contents/);
+	await s.show();
+	assert.match(viewText(s.views[0]), /- ask: Ask the user/);
+});
+
+test("inventory order is stable and tool changes leave the transcript prefix intact", async () => {
+	const s = setup();
+	await s.start();
+	const tools = [{ name: "read", description: "Read files" }, { name: "list", description: "List files" }];
+	const history = [message("First review")];
+	const texts = [];
+	for (const names of [["read", "list"], ["list", "read"], ["read"], ["advisor"]]) {
+		s.setTools(tools.reverse(), names);
+		await s.execute(`call-${history.length}`, history);
+		texts.push(s.completions.at(-1).messages[0].content[0].text);
+		history.push(message("Follow up"));
+	}
+	assert.equal(texts[0].split("End of transcript.")[1], texts[1].split("End of transcript.")[1]);
+	assert.ok(texts[2].startsWith(texts[1].split("End of transcript.")[0]));
+	assert.match(texts[2], /- read: Read files/);
+	assert.doesNotMatch(texts[2], /List files/);
+	assert.doesNotMatch(texts[3], /Active working-agent tools|Read files/);
 });
 
 test("main-agent system messages are quoted evidence and do not activate tools", async () => {
