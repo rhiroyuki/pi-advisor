@@ -20,26 +20,26 @@
  *     config file) selects the advisor model.
  *   - Registers a parameterless `advisor` tool that is only active when a
  *     model is configured.
- *   - On call, the whole current-branch conversation (compaction-aware) is
- *     sent to the advisor model via ctx.modelRegistry.complete() and the
- *     advice comes back as the tool result.
+ *   - On call, the compaction-aware conversation (optionally limited) is
+ *     sent to the advisor model and the advice comes back as the tool result.
  *   - The advisor instructions are appended to the system prompt while the
  *     tool is active.
  */
 
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { stripVTControlCharacters } from "node:util";
 
 import { Type } from "typebox";
 import { MouseRegion, Text, truncateToWidth } from "@earendil-works/pi-tui";
-import { cleanupSessionResources, uuidv7 } from "@earendil-works/pi-ai";
-import type { Context, ImageContent, Model, TextContent, Usage } from "@earendil-works/pi-ai";
+import { cleanupSessionResources, getSupportedThinkingLevels, uuidv7 } from "@earendil-works/pi-ai";
+import type { Context, ImageContent, Model, ModelThinkingLevel, TextContent, Usage } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
 	CONFIG_DIR_NAME,
 	convertToLlm,
+	estimateTokens,
 } from "@earendil-works/pi-coding-agent";
 import type {
 	ExtensionAPI,
@@ -79,7 +79,7 @@ const ADVISOR_TOOL_INSTRUCTIONS = `# Advisor Tool
 
 ${ADVISOR_POLICY}
 
-Each call resends the current transcript at the advisor model's rates. Unless the user asks, skip acknowledgments, summaries, routine edits, ordinary debugging, commits, and completion checks. A task ending or the user saying “keep going” is not a request for review.
+Each call sends the current transcript (subject to the configured context limit) at the advisor model's rates. Unless the user asks, skip acknowledgments, summaries, routine edits, ordinary debugging, commits, and completion checks. A task ending or the user saying “keep going” is not a request for review.
 
 Gather enough evidence to frame the decision first. For example, consult before choosing an architecture, changing a public interface, or starting a difficult-to-reverse migration if the advice could change your approach. For a review of completed work, save the deliverable first. Check advice against primary evidence yourself; do not automatically request a follow-up.`;
 
@@ -232,19 +232,37 @@ function executorToolInventory(pi: ExtensionAPI): string[] {
 		});
 }
 
-/** Pass history as inert evidence, not as assistant/tool turns the model can continue. */
-function buildAdvisorContext(messages: AgentMessage[], pendingCallId: string, inventory: string[]): Context {
+type QuotePart = string | ImageContent;
+
+function renderQuote(parts: Iterable<QuotePart>): (TextContent | ImageContent)[] {
 	const content: (TextContent | ImageContent)[] = [];
-	let text = ["Working agent transcript (quoted evidence):"];
+	let text: string[] = [];
 	const flushText = () => {
 		if (!text.length) return;
 		content.push({ type: "text", text: text.join("\n").replace(/<\/?(?:tool_call|tool_response)>/gi, (tag) => `&lt;${tag.slice(1)}`) });
 		text = [];
 	};
+	for (const part of parts) {
+		if (typeof part === "string") text.push(part);
+		else {
+			flushText();
+			content.push(part);
+		}
+	}
+	flushText();
+	return content;
+}
 
-	for (const message of convertToLlm(messages)) {
+/** Pass history as inert evidence, not as assistant/tool turns the model can continue. */
+function buildAdvisorContext(messages: AgentMessage[], pendingCallId: string, inventory: string[], contextLimit?: number): Context {
+	const quotes: QuotePart[][] = [];
+	let latestUser = -1;
+	let summary = -1;
+	for (const source of messages) {
+		const [message] = convertToLlm([source]);
+		if (!message) continue;
 		if (message.role === "toolResult" && message.toolCallId === pendingCallId) continue;
-		const blocks: (string | ImageContent)[] = [];
+		const blocks: QuotePart[] = [];
 		if (typeof message.content === "string") blocks.push(message.content);
 		else for (const block of message.content) {
 			switch (block.type) {
@@ -268,22 +286,49 @@ function buildAdvisorContext(messages: AgentMessage[], pendingCallId: string, in
 		const heading = message.role === "toolResult"
 			? `Tool result: ${message.toolName} (${message.toolCallId})${message.isError ? " [error]" : ""}`
 			: `${message.role}:`;
-		text.push("", heading);
-		for (const block of blocks) {
-			if (typeof block === "string") text.push(block);
-			else {
-				flushText();
-				content.push(block);
-			}
-		}
+		if (source.role === "user") latestUser = quotes.length;
+		if (source.role === "compactionSummary" || source.role === "branchSummary") summary = quotes.length;
+		quotes.push(["", heading, ...blocks]);
 	}
 
-	text.push("", "End of transcript.");
+	const intro = "Working agent transcript (quoted evidence):";
+	const outro = ["", "End of transcript."];
 	// Keep changing tool availability after the reusable transcript prefix.
-	if (inventory.length) text.push("", "Active working-agent tools (reference only):", ...inventory);
-	text.push("", "Give the working agent a concise assessment and the next step, in plain text.");
-	flushText();
-	return { systemPrompt: ADVISOR_SYSTEM_PROMPT, messages: [{ role: "user", content, timestamp: Date.now() }] };
+	if (inventory.length) outro.push("", "Active working-agent tools (reference only):", ...inventory);
+	outro.push("", "Give the working agent a concise assessment and the next step, in plain text.");
+	const userMessage = (content: (TextContent | ImageContent)[] | string) => ({ role: "user" as const, content, timestamp: Date.now() });
+	const makeContext = (selected: QuotePart[][], notice: string[] = []): Context => ({
+		systemPrompt: ADVISOR_SYSTEM_PROMPT,
+		messages: [userMessage(renderQuote([intro, ...selected.flat(), ...notice, ...outro]))],
+	});
+	const full = makeContext(quotes);
+	if (contextLimit === undefined) return full;
+
+	const systemTokens = estimateTokens(userMessage(ADVISOR_SYSTEM_PROMPT));
+	const inputTokens = contextLimit - systemTokens;
+	if (estimateTokens(full.messages[0]) <= inputTokens) return full;
+
+	const notice = ["", "[Some transcript messages omitted to fit the advisor context limit.]"];
+	let remaining = inputTokens - estimateTokens(userMessage(renderQuote([intro, ...notice, ...outro])));
+	// Round each quote up separately and include the newline joining it to the request.
+	const cost = (parts: QuotePart[]) => estimateTokens(userMessage(renderQuote(["", ...parts])));
+	const required = latestUser >= 0 ? latestUser : summary >= 0 ? summary : quotes.length - 1;
+	if (required >= 0) remaining -= cost(quotes[required]);
+	if (remaining < 0 || required < 0) {
+		throw new Error(`The advisor context limit (${contextLimit} estimated input tokens) is too small for the latest task and advisor prompt. Raise it in /advisor.`);
+	}
+
+	// Work backwards, skipping oversized messages without dropping the task or slicing attachments.
+	const selected: QuotePart[][] = [];
+	for (let i = quotes.length - 1; i >= 0; i--) {
+		if (i !== required) {
+			const tokens = cost(quotes[i]);
+			if (tokens > remaining) continue;
+			remaining -= tokens;
+		}
+		selected.push(quotes[i]);
+	}
+	return makeContext(selected.reverse(), notice);
 }
 
 function modelLabel(model: Model): string {
@@ -304,6 +349,26 @@ function resolveModel(models: Model[], spec: string): Model | undefined {
 	);
 }
 
+interface SavedConfig {
+	model: string | null;
+	contextLimit?: number | null;
+	thinking?: string | null;
+}
+
+function isContextLimit(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function readConfig(value: unknown): SavedConfig | undefined {
+	if (!value || typeof value !== "object" || !("model" in value)) return;
+	if (value.model !== null && (typeof value.model !== "string" || !value.model.trim())) return;
+	return {
+		model: value.model,
+		contextLimit: "contextLimit" in value && isContextLimit(value.contextLimit) ? value.contextLimit : null,
+		thinking: "thinking" in value && typeof value.thinking === "string" ? value.thinking : null,
+	};
+}
+
 export default function advisorExtension(pi: ExtensionAPI) {
 	// --advisor <model> flag (mirrors the flag popular harnesses offer)
 	pi.registerFlag("advisor", {
@@ -312,6 +377,8 @@ export default function advisorExtension(pi: ExtensionAPI) {
 	});
 
 	let advisorModel: Model | undefined;
+	let contextLimit: number | undefined;
+	let thinking: ModelThinkingLevel | undefined;
 	let lastCtx: ExtensionContext | undefined;
 	const requests = new Map<string, AdvisorRequest>();
 	let lastConsultedUserId: string | undefined;
@@ -327,35 +394,27 @@ export default function advisorExtension(pi: ExtensionAPI) {
 
 	// ---- persistence -------------------------------------------------------
 
-	async function loadGlobalModel(models: Model[]): Promise<Model | undefined> {
+	async function loadGlobalConfig(): Promise<SavedConfig | undefined> {
 		try {
-			const raw = await readFile(CONFIG_FILE, "utf8");
-			const parsed = JSON.parse(raw) as { model?: string };
-			if (parsed.model) return resolveModel(models, parsed.model);
+			return readConfig(JSON.parse(await readFile(CONFIG_FILE, "utf8")));
 		} catch {
-			// no config yet
+			return undefined;
 		}
-		return undefined;
 	}
 
-	async function saveGlobalModel(model: Model | undefined): Promise<void> {
+	async function saveConfig(): Promise<void> {
+		const config: SavedConfig = {
+			model: advisorModel ? modelLabel(advisorModel) : null,
+			contextLimit: contextLimit ?? null,
+			thinking: thinking ?? null,
+		};
+		pi.appendEntry(ENTRY_TYPE, config);
 		try {
-			await mkdir(join(homedir(), CONFIG_DIR_NAME, "agent"), { recursive: true });
-			await writeFile(
-				CONFIG_FILE,
-				JSON.stringify({ model: model ? modelLabel(model) : null }, null, 2) + "\n",
-				"utf8",
-			);
+			await mkdir(dirname(CONFIG_FILE), { recursive: true });
+			await writeFile(CONFIG_FILE, JSON.stringify(config, null, 2) + "\n", "utf8");
 		} catch {
 			// best effort; session entry still applies
 		}
-	}
-
-	/** Session-scoped record so a resumed session keeps its advisor. */
-	function recordSessionConfig(model: Model | undefined): void {
-		pi.appendEntry(ENTRY_TYPE, {
-			model: model ? modelLabel(model) : null,
-		});
 	}
 
 	// ---- activation ---------------------------------------------------------
@@ -394,16 +453,61 @@ export default function advisorExtension(pi: ExtensionAPI) {
 
 	// ---- /advisor command ------------------------------------------------------
 
-	async function setAdvisor(model: Model | undefined, ctx: ExtensionContext): Promise<void> {
+	function supportedThinking(model: Model | undefined): ModelThinkingLevel[] {
+		return model?.reasoning ? getSupportedThinkingLevels(model) : [];
+	}
+
+	async function setAdvisor(model: Model | undefined): Promise<void> {
 		// Reselecting the same model preserves both a warm key and an explicit opt-out.
 		const changed = !model || !advisorModel || modelLabel(model) !== modelLabel(advisorModel);
+		thinking = supportedThinking(model).find((level) => level === thinking);
 		activateAdvisor(model, changed);
-		recordSessionConfig(model);
-		await saveGlobalModel(model);
+		await saveConfig();
+	}
+
+	async function configure(ctx: ExtensionContext): Promise<void> {
+		const modelOption = `Model: ${advisorModel ? modelLabel(advisorModel) : "off"}`;
+		const contextOption = `Context limit: ${contextLimit === undefined ? "full transcript" : `${contextLimit} estimated input tokens`}`;
+		const levels = supportedThinking(advisorModel);
+		const thinkingOption = `Thinking: ${thinking ?? (levels.length ? "provider default" : "unavailable")}`;
+		const choice = await ctx.ui.select("Advisor settings", [modelOption, contextOption, thinkingOption, "Turn advisor off"]);
+		if (choice === modelOption) {
+			const models = ctx.modelRegistry.getAvailable();
+			const picked = await ctx.ui.select("Advisor model", models.map(modelLabel));
+			const model = models.find((candidate) => modelLabel(candidate) === picked);
+			if (!model) return;
+			await setAdvisor(model);
+			notifyResult(ctx, model);
+		} else if (choice === contextOption) {
+			const input = (await ctx.ui.input("Advisor context limit (estimated input tokens, or full)", "full"))?.trim().toLowerCase();
+			if (input === undefined) return;
+			const value = /^\d+$/.test(input) ? Number(input) : undefined;
+			if (input !== "full" && !isContextLimit(value)) {
+				ctx.ui.notify('Enter a positive whole number of tokens, or "full".', "warning");
+				return;
+			}
+			contextLimit = value;
+			await saveConfig();
+			ctx.ui.notify(`Advisor context limit: ${value === undefined ? "full transcript" : `${value} estimated input tokens`}.`, "info");
+		} else if (choice === thinkingOption) {
+			if (!levels.length) {
+				ctx.ui.notify("Choose an advisor model that supports thinking to set its effort.", "info");
+				return;
+			}
+			const picked = await ctx.ui.select("Advisor thinking effort", ["provider default", ...levels]);
+			const level = levels.find((candidate) => candidate === picked);
+			if (picked !== "provider default" && level === undefined) return;
+			thinking = level;
+			await saveConfig();
+			ctx.ui.notify(`Advisor thinking: ${picked}.`, "info");
+		} else if (choice === "Turn advisor off") {
+			await setAdvisor(undefined);
+			ctx.ui.notify("Advisor: off", "info");
+		}
 	}
 
 	pi.registerCommand("advisor", {
-		description: "Choose the advisor model, turn it off, inspect a request, or configure prompt caching",
+		description: "Configure the advisor model, context limit, and thinking, or manage requests and caching",
 		getArgumentCompletions: (prefix) => {
 			const models = ctx0Models(lastCtx);
 			const items = models.map((m) => ({
@@ -452,47 +556,25 @@ export default function advisorExtension(pi: ExtensionAPI) {
 				else ctx.ui.notify("No advisor request to show yet.", "info");
 				return;
 			}
-			const models = ctx.modelRegistry.getAvailable();
-
 			if (!arg) {
-				// Interactive picker
-				if (!ctx.hasUI) {
-					ctx.ui.notify("Usage: /advisor <model> | off | show | cache [short|off]", "info");
-					return;
-				}
-				const options = [
-					...(advisorModel ? [modelLabel(advisorModel)] : []),
-					"off",
-					...models.filter((m) => modelLabel(m) !== advisorModel).map(modelLabel),
-				];
-				const choice = await ctx.ui.select(
-					`Advisor model${advisorModel ? ` (current: ${modelLabel(advisorModel)})` : ""}:`,
-					options,
-				);
-				if (choice === undefined || choice === "off") {
-					await setAdvisor(undefined, ctx);
-					ctx.ui.notify("Advisor: off", "info");
-					return;
-				}
-				const picked = resolveModel(models, choice);
-				await setAdvisor(picked, ctx);
-				notifyResult(ctx, picked, choice);
+				if (ctx.hasUI) await configure(ctx);
+				else ctx.ui.notify("Usage: /advisor <model> | off | show | cache [short|off]", "info");
 				return;
 			}
 
 			if (arg.toLowerCase() === "off" || arg.toLowerCase() === "none") {
-				await setAdvisor(undefined, ctx);
+				await setAdvisor(undefined);
 				ctx.ui.notify("Advisor: off", "info");
 				return;
 			}
 
-			const picked = resolveModel(models, arg);
+			const picked = resolveModel(ctx.modelRegistry.getAvailable(), arg);
 			if (!picked) {
-				ctx.ui.notify(`Advisor: model "${arg}" not found. Try /advisor for the list.`, "error");
+				ctx.ui.notify(`Advisor: model "${arg}" not found. Open /advisor and choose Model for the list.`, "error");
 				return;
 			}
-			await setAdvisor(picked, ctx);
-			notifyResult(ctx, picked, arg);
+			await setAdvisor(picked);
+			notifyResult(ctx, picked);
 		},
 	});
 
@@ -500,11 +582,7 @@ export default function advisorExtension(pi: ExtensionAPI) {
 		return ctx ? ctx.modelRegistry.getAvailable() : [];
 	}
 
-	function notifyResult(ctx: ExtensionContext, picked: Model | undefined, spec: string): void {
-		if (!picked) {
-			ctx.ui.notify(`Advisor: model "${spec}" not found.`, "error");
-			return;
-		}
+	function notifyResult(ctx: ExtensionContext, picked: Model): void {
 		let message = `Advisor set to ${modelLabel(picked)}`;
 		// Pairing check: the advisor should be at least as capable
 		// as the base model. Pi has no capability ranks, so warn only on the
@@ -565,7 +643,7 @@ export default function advisorExtension(pi: ExtensionAPI) {
 			}
 
 			try {
-				const context = buildAdvisorContext(messages, toolCallId, executorToolInventory(pi));
+				const context = buildAdvisorContext(messages, toolCallId, executorToolInventory(pi), contextLimit);
 				// Sibling calls may run before Pi appends the first tool result.
 				lastConsultedUserId = latest?.id;
 				if (ctx.mode === "tui") {
@@ -579,15 +657,18 @@ export default function advisorExtension(pi: ExtensionAPI) {
 					content: [{ type: "text", text: `Consulting ${modelLabel(advisorModel)}...` }],
 					details: { model: modelLabel(advisorModel) },
 				});
-				const response = await ctx.modelRegistry.complete(
-					advisorModel,
-					context,
-					{
-						signal,
-						cacheRetention: cacheSessionId ? "short" : "none",
-						sessionId: cacheSessionId ?? uuidv7(),
-					},
-				);
+				const options = {
+					signal,
+					cacheRetention: cacheSessionId ? "short" as const : "none" as const,
+					sessionId: cacheSessionId ?? uuidv7(),
+				};
+				const response = thinking === undefined
+					? await ctx.modelRegistry.complete(advisorModel, context, options)
+					: await ctx.modelRegistry.streamSimple(advisorModel, context, {
+						...options,
+						// Pi's provider-neutral API represents explicit off as absent reasoning.
+						reasoning: thinking === "off" ? undefined : thinking,
+					}).result();
 
 				if (response.stopReason === "aborted") {
 					return {
@@ -614,16 +695,14 @@ export default function advisorExtension(pi: ExtensionAPI) {
 					};
 				}
 
-				if (!advice) {
+				if (response.stopReason === "error" || !advice) {
 					const blockTypes = response.content.map((c) => c.type).join(",") || "<none>";
+					const error = response.stopReason === "error"
+						? `Advisor call failed: ${response.errorMessage ?? "unknown provider error"}`
+						: `The advisor returned no text (stopReason=${response.stopReason}, blocks=${blockTypes}).`;
 					return {
-						content: [
-							{
-								type: "text",
-								text: `[advisor] The advisor returned no text (stopReason=${response.stopReason}, blocks=${blockTypes}).`,
-							},
-						],
-						details: { model: modelLabel(advisorModel), error: `empty advice (stopReason=${response.stopReason})`, usage: response.usage },
+						content: [{ type: "text", text: `[advisor] ${error}` }],
+						details: { model: modelLabel(advisorModel), error, usage: response.usage },
 						usage: response.usage,
 						isError: true,
 					};
@@ -705,26 +784,20 @@ export default function advisorExtension(pi: ExtensionAPI) {
 		lastCtx = ctx;
 
 		// Session entry (per-conversation choice) wins over the global default.
-		let model: Model | undefined;
-		const branch = ctx.sessionManager.getBranch();
-		for (const entry of branch) {
+		let config: SavedConfig | undefined;
+		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type === "custom" && entry.customType === ENTRY_TYPE) {
-				const data = entry.data as { model?: string | null } | undefined;
-				if (data && "model" in data) {
-					model = data.model
-						? resolveModel(ctx.modelRegistry.getAvailable(), data.model)
-						: undefined;
-				}
+				config = readConfig(entry.data) ?? config;
 			}
 		}
-		if (model === undefined) {
-			model = await loadGlobalModel(ctx.modelRegistry.getAvailable());
-		}
+		config ??= await loadGlobalConfig();
+		const models = ctx.modelRegistry.getAvailable();
+		let model = config?.model ? resolveModel(models, config.model) : undefined;
 
-		// --advisor flag wins over everything for this session.
+		// --advisor flag overrides the configured model for this session.
 		const flag = pi.getFlag("advisor");
 		if (typeof flag === "string" && flag.trim()) {
-			const resolved = resolveModel(ctx.modelRegistry.getAvailable(), flag);
+			const resolved = resolveModel(models, flag);
 			if (resolved) model = resolved;
 			else
 				ctx.ui.notify(
@@ -733,6 +806,8 @@ export default function advisorExtension(pi: ExtensionAPI) {
 				);
 		}
 
+		contextLimit = config?.contextLimit ?? undefined;
+		thinking = supportedThinking(model).find((level) => level === config?.thinking);
 		activateAdvisor(model, true);
 	};
 

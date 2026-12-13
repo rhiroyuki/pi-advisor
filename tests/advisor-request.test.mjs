@@ -1,25 +1,44 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { after } from "node:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
-import advisorExtension from "../extensions/advisor.ts";
+
+// The extension resolves its global config path during import. Never touch the real config.
+const home = await mkdtemp(join(tmpdir(), "pi-advisor-test-"));
+after(() => rm(home, { recursive: true, force: true }));
+const originalHome = process.env.HOME;
+process.env.HOME = home;
+const { default: advisorExtension } = await import("../extensions/advisor.ts");
+if (originalHome === undefined) delete process.env.HOME;
+else process.env.HOME = originalHome;
 
 const model = { provider: "test", id: "advisor" };
 const theme = { fg: (_color, text) => text, bold: (text) => text };
 
-function setup(rows = 80, responseContent = [{ type: "text", text: "Advisor reply" }], usage) {
+function setup(rows = 80, responseContent = [{ type: "text", text: "Advisor reply" }], usage, {
+	models = [model], flag = "test/advisor", entries = [],
+} = {}) {
 	const handlers = new Map();
 	const completions = [];
 	const options = [];
+	const paths = [];
 	const notifications = [];
 	const views = [];
+	const dialogs = [];
+	const selection = [];
 	let closed = 0;
-	let branch = [];
+	let branch = [...entries];
+	let messages = [];
 	let active = [];
 	let tools = [];
 	let tool, command;
 	advisorExtension({
 		registerFlag() {},
-		getFlag: () => "test/advisor",
+		getFlag: () => flag,
+		appendEntry: (customType, data) => branch.push({ type: "custom", customType, data }),
 		getActiveTools: () => active,
 		setActiveTools: (names) => { active = names; },
 		getAllTools: () => tools,
@@ -31,16 +50,34 @@ function setup(rows = 80, responseContent = [{ type: "text", text: "Advisor repl
 		mode: "tui",
 		hasUI: true,
 		modelRegistry: {
-			getAvailable: () => [model],
+			getAvailable: () => models,
 			complete: async (_model, request, requestOptions) => {
+				paths.push("complete");
 				completions.push(request);
 				options.push(requestOptions);
 				return { content: responseContent, usage };
 			},
+			streamSimple(_model, request, requestOptions) {
+				paths.push("streamSimple");
+				completions.push(request);
+				options.push(requestOptions);
+				return { result: async () => ({ content: responseContent, usage }) };
+			},
 		},
-		sessionManager: { getBranch: () => branch },
+		sessionManager: { getBranch: () => [...branch, ...messages] },
 		ui: {
 			setStatus() {},
+			async select(title, items) {
+				dialogs.push({ title, items });
+				const response = selection.shift();
+				if (typeof response === "number") return items[response];
+				if (response !== undefined) assert.ok(items.includes(response));
+				return response;
+			},
+			async input(title) {
+				dialogs.push({ title });
+				return selection.shift();
+			},
 			notify: (message) => notifications.push(message),
 			async custom(factory) {
 				const keys = { matches: (input, key) => input === key };
@@ -50,7 +87,9 @@ function setup(rows = 80, responseContent = [{ type: "text", text: "Advisor repl
 		},
 	};
 	return {
-		completions, options, notifications, views,
+		completions, options, paths, notifications, views, dialogs,
+		configEntries: () => [...branch],
+		choose: (...answers) => { selection.push(...answers); return command.handler("", ctx); },
 		setTools(registered, names) { tools = registered; active = names; },
 		command: (args) => command.handler(args, ctx),
 		shutdown: () => handlers.get("session_shutdown")({}, ctx),
@@ -62,8 +101,8 @@ function setup(rows = 80, responseContent = [{ type: "text", text: "Advisor repl
 		navigate: () => handlers.get("session_tree")({}, ctx),
 		show: () => command.handler("show", ctx),
 		renderCall: (id) => tool.renderCall({}, theme, { toolCallId: id }),
-		async execute(id, messages) {
-			branch = messages.map((message, index) => ({ type: "message", message, id: `entry-${index}` }));
+		async execute(id, history) {
+			messages = history.map((message, index) => ({ type: "message", message, id: `entry-${index}` }));
 			return tool.execute(id, {}, undefined, undefined, ctx);
 		},
 	};
@@ -355,4 +394,102 @@ test("the viewer scrolls within the terminal and closes on Escape", async () => 
 	assert.equal(viewText(view), before);
 	view.handleInput("tui.select.cancel");
 	assert.equal(s.closed(), 1);
+});
+
+test("the settings menu uses the advisor model's effort levels and cancellation is inert", async () => {
+	const reasoning = { provider: "test", id: "reasoning", reasoning: true, thinkingLevelMap: { minimal: null, xhigh: "extended" } };
+	const s = setup(80, undefined, undefined, { models: [model, reasoning] });
+	await s.start();
+	await s.choose(); // Escape from the top-level menu.
+	await s.choose(0); // Escape from the model picker.
+	await s.choose(1); // Escape from limit input.
+	await s.choose(1, "1.5");
+	assert.match(s.notifications.at(-1), /positive whole number/);
+	assert.equal(s.configEntries().length, 0);
+	assert.match((await s.prompt()).systemPrompt, /Advisor Tool/);
+	assert.match(s.dialogs[0].items[2], /unavailable/);
+
+	await s.choose(0, "test/reasoning");
+	await s.command("cache off");
+	await s.choose(2, "xhigh");
+	assert.deepEqual(s.dialogs.at(-1).items, ["provider default", "off", "low", "medium", "high", "xhigh"]);
+	const task = [message("Consider the migration")];
+	await s.execute("deep", task);
+	assert.equal(s.paths.at(-1), "streamSimple");
+	assert.equal(s.options.at(-1).reasoning, "xhigh");
+	assert.equal(s.options.at(-1).cacheRetention, "none");
+	await s.choose(2, "off");
+	assert.match((await s.execute("duplicate", task)).details.error, /already consulted/);
+	await s.execute("off", [...task, message("Consider the new plan")]);
+	assert.equal(s.paths.at(-1), "streamSimple");
+	assert.equal(s.options.at(-1).reasoning, undefined);
+	await s.choose(2, "provider default");
+	await s.execute("default", [...task, message("New plan"), message("Check the plan")]);
+	assert.equal(s.paths.at(-1), "complete");
+	await s.choose(2, "high");
+	await s.choose(0, "test/advisor");
+	await s.choose();
+	assert.match(s.dialogs.at(-1).items[2], /unavailable/);
+	assert.equal(s.configEntries().at(-1).data.thinking, null);
+});
+
+test("an explicit context limit bounds the quoted request and preserves the latest task", async () => {
+	const s = setup();
+	await s.start();
+	await s.choose(1, "900");
+	s.setTools([{ name: "read", description: "Read file contents" }], ["read", "advisor"]);
+	const task = [
+		message("stale text ".repeat(1000)),
+		message("Review the newest change"),
+		{ role: "toolResult", toolName: "read", toolCallId: "read-image", content: [{ type: "image", mimeType: "image/png", data: "base64" }] },
+		assistant({ type: "text", text: "Small relevant finding" }, call("limited", "advisor")),
+	];
+	await s.execute("limited", task);
+	const request = s.completions[0];
+	assert.ok(estimateTokens(message(request.systemPrompt)) + estimateTokens(request.messages[0]) <= 900);
+	await s.show();
+	const preview = viewText(s.views[0]);
+	assert.match(preview, /Review the newest change/);
+	assert.match(preview, /Small relevant finding/);
+	assert.match(preview, /Some transcript messages omitted/);
+	assert.match(preview, /Read file contents/);
+	assert.doesNotMatch(preview, /stale text|read-image|Tool call: advisor/);
+	assert.equal(request.messages[0].content.some((block) => block.type === "image"), false);
+
+	const oversized = [...task, message("Task too large ".repeat(1000))];
+	assert.match((await s.execute("too-large", oversized)).details.error, /context limit.*too small/);
+	assert.equal(s.completions.length, 1);
+	await s.choose(1, "full");
+	await s.execute("full", oversized);
+	assert.match(s.completions[1].messages[0].content[0].text, /stale text/);
+	assert.equal(s.completions[1].messages[0].content.some((block) => block.type === "image" && block.data === "base64"), true);
+});
+
+test("advisor settings restore from the global default or the active branch snapshot", async () => {
+	const reasoning = { provider: "test", id: "reasoning", reasoning: true };
+	const registry = { models: [model, reasoning], flag: null };
+	const s = setup(80, undefined, undefined, registry);
+	await s.start();
+	await s.choose(0, "test/reasoning");
+	await s.choose(1, "5000");
+	await s.choose(2, "medium");
+	const configured = s.configEntries();
+	const fresh = setup(80, undefined, undefined, registry);
+	await fresh.start();
+	await fresh.choose();
+	assert.deepEqual(fresh.dialogs[0].items.slice(0, 3), [
+		"Model: test/reasoning", "Context limit: 5000 estimated input tokens", "Thinking: medium",
+	]);
+
+	await s.choose(3); // A branch that explicitly disables the advisor must stay off.
+	const disabled = s.configEntries();
+	await fresh.command("test/advisor"); // Override the global default, not the other branch.
+	const fork = setup(80, undefined, undefined, { ...registry, entries: disabled });
+	await fork.start();
+	assert.equal(await fork.prompt(), undefined);
+	const resumed = setup(80, undefined, undefined, { ...registry, entries: configured });
+	await resumed.navigate();
+	await resumed.execute("restored", [message("Review this"), assistant({ type: "text", text: "excess ".repeat(5000) })]);
+	assert.equal(resumed.options[0].reasoning, "medium");
+	assert.match(resumed.completions[0].messages[0].content[0].text, /Some transcript messages omitted/);
 });

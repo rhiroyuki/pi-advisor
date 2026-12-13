@@ -35,15 +35,16 @@ pi -e git:github.com/rhiroyuki/pi-advisor
 ### Enable the advisor
 
 1. Start `pi`, or run `/reload` inside an existing Pi session.
-2. Type `/advisor` in Pi and choose a reviewer model from the list. Pick a
-   model you already have access to, ideally stronger than your main model.
+2. Type `/advisor` in Pi, select **Model**, and choose a reviewer you already
+   have access to, ideally stronger than your main model.
 3. Check the footer for `advisor: <provider/model>`. This confirms the advisor
    is enabled without making a paid consultation.
 
 To disable consultations without uninstalling the extension, run `/advisor off`.
 
-**Privacy:** Each consultation sends the current branch’s conversation to the
-selected advisor provider, which may differ from your main model’s provider.
+**Privacy:** Each consultation sends all or part of the current branch’s
+conversation to the selected advisor provider, which may differ from your main
+model’s provider.
 This can include source code, command output, images, and active tool
 descriptions. Secrets in that content are not automatically redacted. Choose a
 provider you trust with this data, or use `/advisor off` to disable consultations.
@@ -73,10 +74,10 @@ with a custom tool:
 | Reference harnesses | pi-advisor |
 |---|---|
 | `--advisor <model>` flag | `pi --advisor <model>` flag (registered via `pi.registerFlag`) |
-| `/advisor` command | `/advisor [model|off|show|cache]` with an interactive model picker |
-| Advisor stored in settings | `~/.pi/agent/advisor.json` (global default) + per-session entry (resumed sessions keep their advisor) |
+| `/advisor` command | `/advisor [model|off|show|cache]` with an interactive settings menu |
+| Advisor stored in settings | `~/.pi/agent/advisor.json` (global default) + branch settings that restore with the session |
 | `advisor` tool attached to requests | Registered parameterless `advisor` tool, active only when a model is configured |
-| API forwards full conversation | Tool forwards the compaction-aware current-branch conversation via `ctx.modelRegistry.complete()` |
+| API forwards full conversation | Tool forwards the compaction-aware current branch, subject to the configured context limit |
 | Capability-rank pairing check | Warns when advisor == current main model (Pi has no rank catalog) |
 | `# Advisor Tool` system prompt block | Selective review guidance appended in `before_agent_start` while the tool is active |
 | Advisor result blocks in transcript | Advice returned as tool result with nested usage accounting and a custom TUI renderer |
@@ -94,7 +95,7 @@ presented as advice.
 After installation, start Pi with `pi --advisor provider/model-id` (substitute
 an available model), or choose one during a session:
 
-- `/advisor` — open the model picker (TUI), or
+- `/advisor` — open the settings menu (TUI), or
 - `/advisor provider/model-id` — set directly, or
 - `/advisor off` — disable.
 
@@ -128,6 +129,26 @@ forwarded; image data is sent as an attachment and shown as a placeholder. The
 last eight requests are kept in memory only. Switching sessions or branches,
 or reloading Pi, clears them.
 
+## Context limit and thinking
+
+Open `/advisor` to see the current settings. Choose **Context limit** or
+**Thinking** to change one; press Escape to leave it unchanged.
+
+- **Context limit** — enter a positive whole number for an estimated input
+  token budget, or `full` to send the full compaction-aware transcript (the
+  default). The budget includes the advisor prompt, tool descriptions, and
+  images. When the transcript is too large, the advisor keeps the latest user
+  task and prioritizes recent messages that fit. If the task and prompt alone
+  won't fit, no provider request is made. Token counts are approximate; this
+  setting does not change the model's context window or cap its output.
+- **Thinking** — choose the provider default or an effort level supported by
+  the selected advisor model. **Off** appears only when Pi reports support for
+  it. Unsupported effort selections reset when you change models. This setting
+  does not change the main model's thinking level.
+
+These settings become the global defaults for new sessions. A saved configuration
+on the current branch takes precedence when resuming or switching branches.
+
 ## Prompt caching
 
 **Short caching is on by default for all advisor providers.** Pi reuses a
@@ -142,8 +163,8 @@ requested mode, not a guarantee that the provider will cache the prompt.
 Changing or disabling the advisor, navigating the session tree, switching
 sessions, or reloading Pi resets the override and discards the previous ID.
 These controls don’t clear the provider’s cache or change the main model’s
-settings. Each consultation still sends the full current transcript and counts
-toward the one-call limit.
+settings or the one-call limit. A context limit can reduce cache reuse when
+older messages are omitted.
 
 Cache support, retention times, and pricing vary by provider and model.
 Repeated consultations can benefit from a shared prompt prefix, but cache
