@@ -1,6 +1,6 @@
 {
   "name": "@rhiroyuki/pi-advisor",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Let Pi consult a second model for tool-free advice on coding decisions and reviews, with request previews and token usage.",
   "keywords": ["pi-package", "pi-extension", "advisor", "code-review"],
   "homepage": "https://github.com/rhiroyuki/pi-advisor#readme",
