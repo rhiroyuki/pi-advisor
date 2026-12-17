@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
+import { getKeybindings, visibleWidth } from "@earendil-works/pi-tui";
 
 // The extension resolves its global config path during import. Never touch the real config.
 const home = await mkdtemp(join(tmpdir(), "pi-advisor-test-"));
@@ -16,10 +17,10 @@ if (originalHome === undefined) delete process.env.HOME;
 else process.env.HOME = originalHome;
 
 const model = { provider: "test", id: "advisor" };
-const theme = { fg: (_color, text) => text, bold: (text) => text };
+const theme = { fg: (_color, text) => text, bold: (text) => text, style: (text) => text };
 
 function setup(rows = 80, responseContent = [{ type: "text", text: "Advisor reply" }], usage, {
-	models = [model], flag = "test/advisor", entries = [],
+	models = [model], flag = "test/advisor", entries = [], cwd = process.cwd(), respond, interact,
 } = {}) {
 	const handlers = new Map();
 	const completions = [];
@@ -30,15 +31,27 @@ function setup(rows = 80, responseContent = [{ type: "text", text: "Advisor repl
 	const dialogs = [];
 	const selection = [];
 	let closed = 0;
-	let branch = [...entries];
+	const customEntries = entries.map(entry => ({ entry, after: undefined }));
+	const ids = new WeakMap();
+	let nextId = 0;
 	let messages = [];
+	const getBranch = () => [
+		...customEntries.filter(item => !item.after).map(item => item.entry),
+		...messages.flatMap(entry => [entry, ...customEntries.filter(item => item.after === entry.id).map(item => item.entry)]),
+	];
+	const setMessages = history => {
+		messages = history.map(message => {
+			if (!ids.has(message)) ids.set(message, `entry-${nextId++}`);
+			return { type: "message", message, id: ids.get(message) };
+		});
+	};
 	let active = [];
 	let tools = [];
 	let tool, command;
 	advisorExtension({
 		registerFlag() {},
 		getFlag: () => flag,
-		appendEntry: (customType, data) => branch.push({ type: "custom", customType, data }),
+		appendEntry: (customType, data) => customEntries.push({ entry: { type: "custom", customType, data }, after: messages.at(-1)?.id }),
 		getActiveTools: () => active,
 		setActiveTools: (names) => { active = names; },
 		getAllTools: () => tools,
@@ -48,6 +61,7 @@ function setup(rows = 80, responseContent = [{ type: "text", text: "Advisor repl
 	});
 	const ctx = {
 		mode: "tui",
+		cwd,
 		hasUI: true,
 		modelRegistry: {
 			getAvailable: () => models,
@@ -55,16 +69,16 @@ function setup(rows = 80, responseContent = [{ type: "text", text: "Advisor repl
 				paths.push("complete");
 				completions.push(request);
 				options.push(requestOptions);
-				return { content: responseContent, usage };
+				return respond ? respond(request, requestOptions, completions.length) : { role: "assistant", content: responseContent, usage };
 			},
 			streamSimple(_model, request, requestOptions) {
 				paths.push("streamSimple");
 				completions.push(request);
 				options.push(requestOptions);
-				return { result: async () => ({ content: responseContent, usage }) };
+				return { result: async () => respond ? respond(request, requestOptions, completions.length) : { role: "assistant", content: responseContent, usage } };
 			},
 		},
-		sessionManager: { getBranch: () => [...branch, ...messages] },
+		sessionManager: { getBranch },
 		ui: {
 			setStatus() {},
 			async select(title, items) {
@@ -79,16 +93,21 @@ function setup(rows = 80, responseContent = [{ type: "text", text: "Advisor repl
 				return selection.shift();
 			},
 			notify: (message) => notifications.push(message),
-			async custom(factory) {
-				const keys = { matches: (input, key) => input === key };
-				const view = factory({ terminal: { rows }, requestRender() {} }, theme, keys, () => { closed++; });
+			async custom(factory, options) {
+				const keys = { matches: (input, key) => input === key || getKeybindings().matches(input, key) };
+				let result;
+				const view = factory({ terminal: { rows }, requestRender() {} }, theme, keys, value => { closed++; result = value; });
 				views.push(view);
+				interact?.(view, options);
+				return result;
 			},
 		},
 	};
 	return {
 		completions, options, paths, notifications, views, dialogs,
-		configEntries: () => [...branch],
+		configEntries: () => getBranch().filter(entry => entry.customType === "advisor-config"),
+		entries: getBranch,
+		setMessages,
 		choose: (...answers) => { selection.push(...answers); return command.handler("", ctx); },
 		setTools(registered, names) { tools = registered; active = names; },
 		command: (args) => command.handler(args, ctx),
@@ -101,9 +120,9 @@ function setup(rows = 80, responseContent = [{ type: "text", text: "Advisor repl
 		navigate: () => handlers.get("session_tree")({}, ctx),
 		show: () => command.handler("show", ctx),
 		renderCall: (id) => tool.renderCall({}, theme, { toolCallId: id }),
-		async execute(id, history) {
-			messages = history.map((message, index) => ({ type: "message", message, id: `entry-${index}` }));
-			return tool.execute(id, {}, undefined, undefined, ctx);
+		async execute(id, history, args = {}, signal) {
+			setMessages(history);
+			return tool.execute(id, args, signal, undefined, ctx);
 		},
 	};
 }
@@ -123,7 +142,7 @@ test("system prompt and tool guidance encourage proactive advice before conseque
 		assert.match(text, /No explicit user request is needed/);
 		assert.match(text, /when the user asks.*substantive review/);
 		assert.match(text, /Skip routine work/);
-		assert.match(text, /At most one call per user message/);
+		assert.match(text, /configured number of rounds per user message/);
 		assert.doesNotMatch(text, /at least once|before writing, editing|when stuck|again before declaring/i);
 	}
 	assert.match(s.tool.promptSnippet, /Proactive second opinion before major changes/);
@@ -135,7 +154,7 @@ test("a duplicate consultation never reaches the provider, even before the resul
 	const task = message("Ask the advisor");
 	const [first, duplicate] = await Promise.all([s.execute("a", [task]), s.execute("b", [task])]);
 	assert.equal(first.details.advice, "Advisor reply");
-	assert.match(duplicate.details.error, /already consulted/);
+	assert.match(duplicate.details.error, /already in progress/);
 	assert.equal(s.completions.length, 1);
 
 	await s.start(); // Reload clears in-memory state but not session history.
@@ -358,7 +377,7 @@ test("tool-call markup is reported as an error, not returned as advice", async (
 		await s.start();
 		const result = await s.execute("advisor-1", [message("Review the change")]);
 		assert.equal(result.isError, true);
-		assert.match(result.details.error, /tool call/i);
+		assert.match(result.details.error, /tool[- ]call/i);
 		assert.doesNotMatch(result.content[0].text, /<tool_call>/);
 		assert.equal(s.completions.length, 1);
 	}
@@ -412,7 +431,7 @@ test("the settings menu uses the advisor model's effort levels and cancellation 
 	await s.choose(0, "test/reasoning");
 	await s.command("cache off");
 	await s.choose(2, "xhigh");
-	assert.deepEqual(s.dialogs.at(-1).items, ["provider default", "off", "low", "medium", "high", "xhigh"]);
+	assert.deepEqual(s.dialogs.findLast(dialog => dialog.title === "Advisor thinking effort").items, ["provider default", "off", "low", "medium", "high", "xhigh"]);
 	const task = [message("Consider the migration")];
 	await s.execute("deep", task);
 	assert.equal(s.paths.at(-1), "streamSimple");
@@ -481,7 +500,7 @@ test("advisor settings restore from the global default or the active branch snap
 		"Model: test/reasoning", "Context limit: 5000 estimated input tokens", "Thinking: medium",
 	]);
 
-	await s.choose(3); // A branch that explicitly disables the advisor must stay off.
+	await s.choose("Turn advisor off"); // A branch that explicitly disables the advisor must stay off.
 	const disabled = s.configEntries();
 	await fresh.command("test/advisor"); // Override the global default, not the other branch.
 	const fork = setup(80, undefined, undefined, { ...registry, entries: disabled });
@@ -492,4 +511,200 @@ test("advisor settings restore from the global default or the active branch snap
 	await resumed.execute("restored", [message("Review this"), assistant({ type: "text", text: "excess ".repeat(5000) })]);
 	assert.equal(resumed.options[0].reasoning, "medium");
 	assert.match(resumed.completions[0].messages[0].content[0].text, /Some transcript messages omitted/);
+});
+
+const advisorConfig = (data = {}) => ({ type: "custom", customType: "advisor-config", data: { model: "test/advisor", ...data } });
+const advisorResult = (id, result) => ({ role: "toolResult", toolName: "advisor", toolCallId: id, ...result });
+
+test("threads preserve their initial prefix, spend failed rounds, and reset on a new user message", async () => {
+	const s = setup(80, undefined, undefined, { entries: [advisorConfig()], respond: (_request, _options, index) => {
+		if (index === 2) throw new Error("temporary provider failure");
+		return assistant({ type: "text", text: `reply ${index}` });
+	} });
+	await s.start();
+	const history = [message("Review this change")];
+	const first = await s.execute("opening", history);
+	assert.equal(first.details.advice, "reply 1");
+	history.push(advisorResult("opening", first));
+	assert.match((await s.execute("failed", history, { question: "What could break?" })).details.error, /provider failure/);
+	const third = await s.execute("followup", history, { evidence: "The tests passed." });
+	assert.equal(third.details.advice, "reply 3");
+	assert.deepEqual(s.completions[2].messages.slice(0, 2), [s.completions[0].messages[0], assistant({ type: "text", text: "reply 1" })]);
+	assert.match(JSON.stringify(s.completions[2].messages.at(-1)), /The tests passed/);
+	assert.match((await s.execute("too-many", history, { question: "Any other risks?" })).details.error, /limit reached/);
+	assert.equal(s.completions.length, 3);
+	history.push(advisorResult("followup", third));
+	await s.start();
+	await s.command("history");
+	assert.match(viewText(s.views.at(-1)), /3 rounds attempted · 2 completed · 1 failed/);
+	assert.match(viewText(s.views.at(-1)), /3 used · 0 remaining/);
+	const unrelated = [message("Other branch")];
+	s.setMessages(unrelated);
+	await s.navigate();
+	await s.command("history");
+	assert.match(viewText(s.views.at(-1)), /0 rounds attempted/);
+	assert.equal((await s.execute("next", [...history, message("New turn")])).details.advice, "reply 4");
+});
+
+test("advisor tool flags can be toggled repeatedly with Space in one settings view", async () => {
+	const entries = [advisorConfig()];
+	const s = setup(80, undefined, undefined, { entries, interact: (view, options) => {
+		assert.ok(!options.overlay);
+		assert.match(viewText(view), /^─+[\s\S]*Advisor tools/);
+		assert.match(viewText(view), /Space Toggle/);
+		assert.match(viewText(view), /Enter Save\s+Esc Cancel/);
+		assert.ok(view.render(28).every(line => visibleWidth(line) <= 28));
+		view.handleInput(" ");
+		assert.match(viewText(view), /\[✓\] Read files/);
+		view.handleInput("\x1b[B"); // Down
+		view.handleInput(" ");
+		assert.match(viewText(view), /\[✓\] List directories/);
+		assert.equal(s.closed(), 0);
+		view.handleInput("\r"); // Enter saves and closes.
+	} });
+	await s.start();
+	await s.choose("Advisor tools: 0 enabled");
+	assert.equal(s.views.length, 1);
+	assert.equal(s.closed(), 1);
+	assert.deepEqual(s.configEntries().at(-1).data.tools, ["read_file", "list_directory"]);
+});
+
+test("canceling the advisor checklist discards draft permissions including mouse toggles", async () => {
+	const s = setup(80, undefined, undefined, { entries: [advisorConfig({ tools: ["read_file"] })], interact: view => {
+		const y = view.render(120).findIndex(line => line.includes("Search text"));
+		view.handleMouse({ type: "press", button: "left", y, width: 120 });
+		view.handleMouse({ type: "click", button: "left", y, width: 120 });
+		assert.match(viewText(view), /\[✓\] Search text/);
+		view.handleInput("\x1b");
+	} });
+	await s.start();
+	await s.choose("Advisor tools: 1 enabled");
+	assert.equal(s.closed(), 1);
+	assert.equal(s.configEntries().length, 1);
+	await s.execute("review", [message("Check the plan")]);
+	assert.deepEqual(s.completions[0].tools.map(tool => tool.name), ["read_file"]);
+});
+
+test("auto validates the opening mode and never attaches transcript to a briefing", async () => {
+	const s = setup(80, undefined, undefined, { entries: [advisorConfig({ contextMode: "auto" })] });
+	await s.start();
+	const history = [message("Excluded private transcript")];
+	assert.match((await s.execute("no-mode", history)).details.error, /explicit/);
+	assert.match((await s.execute("no-brief", history, { mode: "briefing" })).details.error, /requires/);
+	await s.execute("brief", history, { mode: "briefing", briefing: { task: "Check X", questions: ["Does X work?"], evidence: "Test output", hypotheses: "Possible race" } });
+	assert.doesNotMatch(JSON.stringify(s.completions[0]), /Excluded private transcript/);
+	assert.match(JSON.stringify(s.completions[0]), /Does X work.*Test output.*Possible race/);
+	assert.match((await s.execute("switch", history, { mode: "transcript", question: "Switch?" })).details.error, /cannot change/);
+	await s.execute("follow", history, { question: "What else?" });
+	assert.equal(s.completions.length, 2);
+	assert.equal(s.completions[1].messages[0], s.completions[0].messages[0]);
+	await s.choose(3);
+	const picker = s.views.at(-1);
+	assert.match(viewText(picker), /can reduce prompt-cache reuse/);
+	picker.handleInput("\x1b[B");
+	assert.doesNotMatch(viewText(picker), /can reduce prompt-cache reuse/);
+	const autoRow = picker.render(120).findIndex(line => /\bAuto\b/.test(line));
+	picker.handleMouse({ type: "move", y: autoRow });
+	assert.match(viewText(picker), /can reduce prompt-cache reuse/);
+});
+
+test("advisor settings reopens after model, context and tool edits or cancellation", async () => {
+	const other = { provider: "test", id: "other" };
+	const s = setup(80, undefined, undefined, { models: [model, other], entries: [advisorConfig()], interact: (view, options) => {
+		assert.equal(options?.overlay, undefined);
+		const text = viewText(view);
+		if (text.includes("Advisor context mode")) view.handleInput("\x1b[B");
+		else if (text.includes("Advisor tools")) view.handleInput(" ");
+		else return;
+		view.handleInput("\r");
+	} });
+	await s.start();
+	await s.choose(0, "test/other", 3, 6, 1); // Cancel the last input, then dismiss the parent.
+	const parents = s.dialogs.filter(dialog => dialog.title === "Advisor settings");
+	assert.equal(parents.length, 5);
+	assert.ok(parents[1].items.includes("Model: test/other"));
+	assert.ok(parents[2].items.includes("Context mode: briefing"));
+	assert.ok(parents[3].items.includes("Advisor tools: 1 enabled"));
+	assert.deepEqual(parents[4].items, parents[3].items);
+	assert.equal(s.configEntries().length, 4);
+});
+
+test("advisor request and history viewers are inline and return to the editor", async () => {
+	const s = setup(80, undefined, undefined, { entries: [advisorConfig()], interact: (view, options) => {
+		assert.equal(options?.overlay, undefined);
+		assert.match(viewText(view), /^─+[\s\S]*Advisor (?:request|history)/);
+		view.handleInput("\x1b");
+	} });
+	await s.start();
+	await s.execute("inline-request", [message("Review a plan")]);
+	await s.show();
+	await s.command("history");
+	assert.equal(s.closed(), 2);
+	assert.equal(s.dialogs.length, 0);
+});
+
+test("advisor tool batches are bounded and only aggregate usage and advice persist", async (t) => {
+	const cwd = await mkdtemp(join(tmpdir(), "advisor-round-tools-"));
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	await writeFile(join(cwd, "a.txt"), "PRIVATE_NESTED_TOOL_EVIDENCE\n");
+	const usage = { input: 12, output: 4, cacheRead: 3, cacheWrite: 2, totalTokens: 21, cost: { total: 0.01 } };
+	const s = setup(80, undefined, undefined, { cwd, entries: [advisorConfig({ tools: ["read_file"], maxToolAttempts: 2 })],
+		respond: (_request, _options, i) => ({ ...assistant(...(i === 1 ? [call("disallowed", "bash"), call("read", "read_file", { path: "a.txt" }), call("over", "read_file", { path: "a.txt" })] : [{ type: "text", text: "Review passed" }])), usage }),
+	});
+	await s.start();
+	const history = [message("Review the file")];
+	const result = await s.execute("review", history);
+	assert.equal(result.details.advice, "Review passed");
+	assert.equal(result.usage.input, 24);
+	assert.equal(result.usage.cacheRead, 6);
+	assert.equal(result.usage.cost.total, 0.02);
+	assert.deepEqual(s.completions[0].tools.map(tool => tool.name), ["read_file"]);
+	assert.equal(s.completions[1].tools, undefined);
+	const nested = s.completions[1].messages.filter(item => item.role === "toolResult");
+	assert.equal(nested.length, 3);
+	assert.match(nested[0].content[0].text, /not enabled/);
+	assert.match(nested[1].content[0].text, /PRIVATE_NESTED_TOOL_EVIDENCE/);
+	assert.match(nested[2].content[0].text, /exhausted/);
+	s.setMessages([...history, advisorResult("review", result)]);
+	await s.command("history");
+	assert.match(viewText(s.views.at(-1)), /Recorded advisor tool attempts: 2/);
+	assert.match(viewText(s.views.at(-1)), /Review passed/);
+	assert.doesNotMatch(JSON.stringify(s.entries()), /PRIVATE_NESTED_TOOL_EVIDENCE/);
+	assert.equal(s.completions.length, 2);
+});
+
+test("navigation interrupts a reserved round without attaching late advice", async () => {
+	let resolve;
+	const s = setup(80, undefined, undefined, { entries: [advisorConfig()], respond: () => new Promise(done => { resolve = done; }) });
+	await s.start();
+	const history = [message("Review my edits")];
+	const inflight = s.execute("started", history);
+	await s.navigate();
+	assert.equal(s.options[0].signal.aborted, true);
+	resolve(assistant({ type: "text", text: "late advice" }));
+	assert.match((await inflight).details.error, /interrupted/);
+	assert.match((await s.execute("retry", history, { question: "Continue?" })).details.error, /no longer live/);
+	await s.command("history");
+	assert.match(viewText(s.views.at(-1)), /1 interrupted/);
+	assert.match(viewText(s.views.at(-1)), /1 used · 2 remaining/);
+	assert.doesNotMatch(viewText(s.views.at(-1)), /late advice/);
+});
+
+test("cancellation counts against a configured one-round limit and preserves measured usage", async () => {
+	const usage = { input: 12, cacheRead: 4, cacheWrite: 0, output: 2, totalTokens: 18, cost: { total: 0.001 } };
+	let resolve;
+	const s = setup(80, undefined, undefined, { entries: [advisorConfig({ maxRounds: 1 })], respond: () => new Promise(done => { resolve = done; }) });
+	await s.start();
+	const controller = new AbortController();
+	const history = [message("Check a decision")];
+	const running = s.execute("canceled", history, {}, controller.signal);
+	controller.abort();
+	resolve({ ...assistant(), usage, stopReason: "aborted" });
+	const failed = await running;
+	assert.equal(failed.isError, true);
+	assert.equal(failed.usage, usage);
+	assert.match((await s.execute("too-late", history, { question: "Try again?" })).details.error, /limit reached/);
+	assert.equal(s.completions.length, 1);
+	await s.command("history");
+	assert.match(viewText(s.views.at(-1)), /1 canceled/);
 });

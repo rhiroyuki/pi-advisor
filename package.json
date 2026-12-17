@@ -1,7 +1,7 @@
 {
   "name": "@rhiroyuki/pi-advisor",
-  "version": "0.2.0",
-  "description": "Let Pi consult a second model for tool-free advice on coding decisions and reviews, with request previews and token usage.",
+  "version": "0.3.0",
+  "description": "Let Pi consult a second model for bounded, multi-round reviews with optional read-only workspace tools.",
   "keywords": ["pi-package", "pi-extension", "advisor", "code-review"],
   "homepage": "https://github.com/rhiroyuki/pi-advisor#readme",
   "repository": {
@@ -12,7 +12,7 @@
     "url": "https://github.com/rhiroyuki/pi-advisor/issues"
   },
   "license": "MIT",
-  "files": ["extensions/advisor.ts"],
+  "files": ["extensions/advisor.ts", "lib/*.ts", "CHANGELOG.md"],
   "publishConfig": {
     "access": "public"
   },

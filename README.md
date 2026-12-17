@@ -2,7 +2,7 @@
 
 Bring the **advisor pattern** from popular agentic coding harnesses to Pi: a
 stronger reviewer model that the working agent consults mid-task through a
-parameterless `advisor` tool.
+bounded, multi-round `advisor` tool.
 
 ## Install in Pi
 
@@ -42,12 +42,12 @@ pi -e git:github.com/rhiroyuki/pi-advisor
 
 To disable consultations without uninstalling the extension, run `/advisor off`.
 
-**Privacy:** Each consultation sends all or part of the current branch’s
-conversation to the selected advisor provider, which may differ from your main
-model’s provider.
-This can include source code, command output, images, and active tool
-descriptions. Secrets in that content are not automatically redacted. Choose a
-provider you trust with this data, or use `/advisor off` to disable consultations.
+**Privacy:** The advisor provider may differ from your main model’s provider.
+By default, the initial request sends the current branch’s conversation. You can
+choose a briefing instead. Either may contain code, command output, images, or
+secrets that are not automatically redacted. With advisor tools enabled, the
+provider also receives their outputs. Choose a provider you trust with this data,
+or use `/advisor off` to disable consultations.
 
 ## The advisor pattern
 
@@ -74,10 +74,10 @@ with a custom tool:
 | Reference harnesses | pi-advisor |
 |---|---|
 | `--advisor <model>` flag | `pi --advisor <model>` flag (registered via `pi.registerFlag`) |
-| `/advisor` command | `/advisor [model|off|show|cache]` with an interactive settings menu |
+| `/advisor` command | `/advisor [model|off|show|history|cache]` with an interactive settings menu |
 | Advisor stored in settings | `~/.pi/agent/advisor.json` (global default) + branch settings that restore with the session |
-| `advisor` tool attached to requests | Registered parameterless `advisor` tool, active only when a model is configured |
-| API forwards full conversation | Tool forwards the compaction-aware current branch, subject to the configured context limit |
+| `advisor` tool attached to requests | `advisor` takes an optional focus question in Transcript mode and opens a bounded thread |
+| API forwards full conversation | Choose compaction-aware Transcript, a focused Briefing, or Auto |
 | Capability-rank pairing check | Warns when advisor == current main model (Pi has no rank catalog) |
 | `# Advisor Tool` system prompt block | Selective review guidance appended in `before_agent_start` while the tool is active |
 | Advisor result blocks in transcript | Advice returned as tool result with nested usage accounting and a custom TUI renderer |
@@ -86,9 +86,8 @@ The conversation is quoted as a transcript so the advisor reads it as evidence
 rather than continuing the working agent’s conversation. The in-flight
 `advisor` call is omitted. After the transcript, the advisor sees a sorted
 list of the working agent’s active tools with brief descriptions, excluding
-`advisor` itself. It can suggest a tool the agent overlooked, but it cannot
-call one. Replies containing tool calls are rejected rather than executed or
-presented as advice.
+`advisor` itself. The working agent’s tools are never callable by the reviewer.
+The reviewer can use its own dedicated read-only tools only if you enable them.
 
 ## Usage
 
@@ -99,6 +98,9 @@ an available model), or choose one during a session:
 - `/advisor provider/model-id` — set directly, or
 - `/advisor off` — disable.
 
+Saving or canceling a settings submenu takes you back to **Advisor settings**.
+Press **Esc** there to return to the editor.
+
 The footer shows `advisor: <provider/model>` while enabled. The agent is
 instructed to consult proactively, without waiting for you to ask, before a
 major change or substantial implementation when a second opinion could improve
@@ -107,9 +109,15 @@ an architecture or starting a hard-to-reverse migration. It can also consult on
 request or for a substantive review of completed work. Routine work and
 completion checks don’t warrant a proactive call.
 
-The extension enforces **one advisor request per user message**, including
-failed attempts. To request a follow-up, send a new message. Viewing a
-previous request doesn’t contact the model or use this allowance.
+Each user message gets one advisor thread and up to **3 rounds** by default.
+The main agent can follow up with a question or new evidence, or stop after the
+first reply. Failed provider attempts count. Change **Rounds per user message**
+under `/advisor` to adjust the cap for new threads.
+
+Use `/advisor history` to see saved replies, statuses, and counts on the active
+branch. History survives a restart in saved Pi sessions; the live reviewer
+thread does not. Reopening a session does not restore spent rounds. Viewing
+history or a request does not contact the model.
 
 Advisor results show token usage when available, for example:
 `90,179 in · 85,120 cached (94.4%) · 120 out · $0.0793 catalog estimate`.
@@ -123,11 +131,35 @@ inspect that call. Without a mouse, use `/advisor show` to open the most recent
 request. Scroll with the arrow keys, Page Up/Down, or the mouse wheel, and press
 Escape to close.
 
-The viewer shows the system prompt and conversation Pi passed to the advisor,
-not the provider’s raw API payload. Thinking and provider signatures are not
-forwarded; image data is sent as an attachment and shown as a placeholder. The
-last eight requests are kept in memory only. Switching sessions or branches,
-or reloading Pi, clears them.
+The viewer shows the system prompt and conversation of each round’s first
+provider request, not the raw API payload. Main-agent thinking and signatures
+are not forwarded. Images appear as placeholders in the viewer. The last eight
+request previews are held in memory only and cleared on session or branch
+changes and reload. Raw nested tool results are not persisted separately, but Pi
+still saves ordinary tool arguments (including briefings and follow-ups) and
+returned advice. Advice may quote tool output; inspect session exports before
+sharing.
+
+## Context and reviewer tools
+
+- **Transcript** (default) sends the compaction-aware branch history. The agent
+  can add a focus question.
+- **Briefing** sends a task, specific questions, and optional evidence,
+  hypotheses, or constraints, without automatically attaching the session.
+- **Auto** allows the agent to choose one of those modes when opening the thread.
+  Switching between modes across consultations can reduce prompt-cache reuse.
+  Follow-ups always keep the initial mode.
+
+Under **Advisor tools**, use the arrow keys and **Space** to toggle multiple
+flags. Press **Enter** to save or **Esc** to discard the changes. You can opt in
+separately to file reads, directory listing, grep-style text search, Git status,
+and Git diffs. Search can return matching lines or filenames and supports regex, case-insensitive matching,
+directory and glob filters. Tools are read-only and workspace-scoped: no shell,
+network, or writes. They omit ignored files, common secret paths, and symlinks.
+Git operations fail closed for repository configurations they cannot safely
+inspect. File exclusions do not redact a transcript or briefing. The default
+is **10 tool attempts per round**, configurable under `/advisor`; each call in a
+batch counts separately, including failed attempts within the cap.
 
 ## Context limit and thinking
 
@@ -136,11 +168,12 @@ Open `/advisor` to see the current settings. Choose **Context limit** or
 
 - **Context limit** — enter a positive whole number for an estimated input
   token budget, or `full` to send the full compaction-aware transcript (the
-  default). The budget includes the advisor prompt, tool descriptions, and
-  images. When the transcript is too large, the advisor keeps the latest user
-  task and prioritizes recent messages that fit. If the task and prompt alone
-  won't fit, no provider request is made. Token counts are approximate; this
-  setting does not change the model's context window or cap its output.
+  default). The budget includes the advisor prompt, tool schemas, and images.
+  When the opening transcript is too large, the advisor keeps the latest user
+  task and prioritizes recent messages that fit. Follow-up and tool-continuation
+  requests that exceed the limit stop rather than rewriting the initial request.
+  Token counts are approximate; this does not change the model’s context window
+  or cap its output.
 - **Thinking** — choose the provider default or an effort level supported by
   the selected advisor model. **Off** appears only when Pi reports support for
   it. Unsupported effort selections reset when you change models. This setting
@@ -163,7 +196,7 @@ requested mode, not a guarantee that the provider will cache the prompt.
 Changing or disabling the advisor, navigating the session tree, switching
 sessions, or reloading Pi resets the override and discards the previous ID.
 These controls don’t clear the provider’s cache or change the main model’s
-settings or the one-call limit. A context limit can reduce cache reuse when
+settings or the round budget. A context limit can reduce cache reuse when
 older messages are omitted.
 
 Cache support, retention times, and pricing vary by provider and model.
@@ -173,9 +206,8 @@ and cost on normal tasks rather than making extra calls to warm the cache.
 
 ## Notes
 
-- The advisor call is a plain completion. The tool list is reference text,
-  not callable definitions. It includes no parameter schemas or source paths.
-  Use **[View request]** to inspect the list sent with a consultation.
+- The working agent’s tool list is reference text with no executable schemas.
+  Callable advisor tool schemas are separate and included only when enabled.
 - The advisor model must be available through `ctx.modelRegistry.getAvailable()`.
 - Model ids match `provider/modelId`, a bare model id, or a case-insensitive
   substring — the same "alias or full ID" spirit as the harness flag.
